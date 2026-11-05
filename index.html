@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0d1014">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>車窓ランナー カメラ版</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=DotGothic16&family=Zen+Kaku+Gothic+New:wght@400;700&display=swap">
+<style>
+/* Layout: 画面いっぱいがカメラ映像。棒人間だけが乗り、操作はどこをタップしてもよい。 */
+:root {
+  --bg: #0d1014;
+  --fg: #f3f0e4;
+  --muted: #c9c6b8;
+  --paper: #e4f0e6;
+  --ink: #1d2a33;
+  --led: #ffb43a;
+  --display: "Dela Gothic One", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+  --body: "Zen Kaku Gothic New", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+  --dot: "DotGothic16", ui-monospace, monospace;
+  color-scheme: dark;
+}
+[hidden] { display: none !important; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font-family: var(--body); overflow: hidden; overscroll-behavior: none; -webkit-user-select: none; user-select: none; }
+#bg, #fg { position: fixed; inset: 0; width: 100%; height: 100%; }
+#bg { object-fit: cover; background: #000; }
+#fg { touch-action: none; }
+#hud {
+  position: fixed; z-index: 3; left: 0; right: 0; top: 0; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; pointer-events: none;
+  padding: max(10px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
+}
+#score { font: 18px var(--dot); color: var(--led); background: #000a; padding: 4px 9px; border-radius: 5px; font-variant-numeric: tabular-nums; }
+#tools { display: flex; gap: 6px; pointer-events: auto; flex-wrap: wrap; justify-content: flex-end; }
+#tools button { font: 700 13px var(--body); color: var(--fg); background: #000a; border: 1px solid #fff4; border-radius: 6px; padding: 8px 10px; min-height: 38px; }
+#tools button[aria-pressed="true"] { background: var(--led); color: #231603; border-color: var(--led); }
+#hint { position: fixed; z-index: 3; left: 50%; transform: translateX(-50%); bottom: max(18px, env(safe-area-inset-bottom, 0px)); font-size: 14px; background: #000b; padding: 6px 12px; border-radius: 6px; max-width: 90%; text-align: center; pointer-events: none; }
+.overlay { position: fixed; inset: 0; z-index: 5; display: flex; overflow: auto; background: var(--bg);
+  padding: max(20px, env(safe-area-inset-top, 0px)) max(20px, env(safe-area-inset-right, 0px)) max(20px, env(safe-area-inset-bottom, 0px)) max(20px, env(safe-area-inset-left, 0px)); }
+.panel { margin: auto; width: min(460px, 100%); display: grid; gap: 14px; }
+h1 { font: 400 clamp(34px, 10vw, 54px)/1.1 var(--display); margin: 0; }
+p { margin: 0; line-height: 1.7; font-size: 15px; }
+.go { font: 400 21px var(--display); padding: 15px; border: 0; border-radius: 6px; background: var(--led); color: #231603; }
+.sub { font: 700 15px var(--body); padding: 12px; border: 1px solid #fff5; border-radius: 6px; background: transparent; color: var(--fg); }
+.small { font-size: 13px; color: var(--muted); }
+#err { color: #ffb4a8; font-weight: 700; }
+button:focus-visible { outline: 3px solid var(--led); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<video id="bg" playsinline muted autoplay hidden></video>
+<canvas id="demo" width="640" height="360" hidden></canvas>
+<canvas id="fg" aria-label="カメラ映像の上を走る棒人間"></canvas>
+
+<div id="hud" hidden>
+  <div id="score">0</div>
+  <div id="tools">
+    <button id="btnAuto" type="button" aria-pressed="true">おまかせ</button>
+    <button id="btnEdges" type="button" aria-pressed="false">足場を見る</button>
+    <button id="btnEnd" type="button">やめる</button>
+  </div>
+</div>
+<div id="hint" hidden>タップでジャンプ。空中でもう1回跳べます</div>
+
+<section class="overlay" id="menu">
+  <div class="panel">
+    <h1>車窓ランナー</h1>
+    <p>スマホのカメラを窓の外に向けると、映っている屋根や山の稜線の上を棒人間が走ります。</p>
+    <button class="go" id="btnCam" type="button">カメラで始める</button>
+    <button class="sub" id="btnDemo" type="button">カメラなしで試す</button>
+    <p id="err" hidden></p>
+    <p class="small">横向きで窓に近づけて構えるとよく動きます。夜は窓の映り込みも足場になります。映像はこのスマホの中だけで処理し、どこにも送信しません。</p>
+  </div>
+</section>
+
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const fg = $('fg'), ctx = fg.getContext('2d'), video = $('bg'), demo = $('demo'), dctx = demo.getContext('2d');
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const hash = (a, b = 0) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+
+let W = 800, H = 450, dpr = 1;
+let src = null, srcW = 0, srcH = 0, running = false, wake = null;
+
+/* ---------- 映像の解析：足場（横方向につながる輪郭）と、高さごとの流れ ---------- */
+const an = document.createElement('canvas');
+const actx = an.getContext('2d', { willReadFrequently: true });
+let AW = 160, AH = 90, S = 2;                      // 解析の解像度と、画面pxへの倍率
+let cur, prev, tmp, E, prefix;
+let T = 18;                                        // 足場とみなす輪郭の強さ
+const NB = 6;
+const flow = new Float32Array(NB);                 // 高さごとの流れ（画面px/秒、負＝左へ）
+let haveFrame = false, sinceNew = 0;
+function setupAnalysis() {
+  const land = W >= H;
+  AW = land ? 160 : Math.round(160 * W / H);
+  AH = land ? Math.round(160 * H / W) : 160;
+  S = W / AW;
+  an.width = AW; an.height = AH;
+  cur = new Float32Array(AW * AH); prev = new Float32Array(AW * AH); tmp = new Float32Array(AW * AH); E = new Float32Array(AW * AH);
+  prefix = new Float32Array(AW + 1);
+  haveFrame = false; flow.fill(0);
+}
+function coverCrop() {                             // object-fit: cover と同じ切り抜き
+  const ar = W / H, sr = srcW / srcH;
+  if (sr > ar) { const sw = srcH * ar; return [(srcW - sw) / 2, 0, sw, srcH]; }
+  const sh = srcW / ar; return [0, (srcH - sh) / 2, srcW, sh];
+}
+const sadVals = new Float32Array(128);
+function blockShift(x0, bw, y0, y1, maxS, pred) {        // 区画がどれだけ横にずれたか（解析px）。不確かなら null
+  // 模様のない区画（空や壁）は当てにならない
+  let tex = 0, n0 = 0;
+  for (let y = y0; y < y1; y += 2) { const o = y * AW; for (let x = x0 + 1; x < x0 + bw; x++) { tex += Math.abs(cur[o + x] - cur[o + x - 1]); n0++; } }
+  if (n0 === 0 || tex / n0 < 1.2) return null;
+  const lo = Math.max(-maxS, x0 + bw - AW), hi = Math.min(maxS, x0);   // prev[x + d] が画面内の範囲
+  let best = 0, bestV = Infinity, sum = 0, cnt = 0;
+  for (let d = lo; d <= hi; d++) {
+    let v = 0;
+    for (let y = y0; y < y1; y += 2) { const o = y * AW; for (let x = x0; x < x0 + bw; x += 2) v += Math.abs(cur[o + x] - prev[o + x - d]); }
+    v *= 1 + 1.5 * Math.abs(d - pred) / maxS;        // 柵のような繰り返し模様では、直前の動きに近い答えを選ぶ
+    sadVals[d - lo] = v; sum += v; cnt++;
+    if (v < bestV) { bestV = v; best = d; }
+  }
+  if (cnt < 5 || bestV > (sum / cnt) * .62) return null;
+  let frac = 0; const i = best - lo;
+  if (i > 0 && i < cnt - 1) { const l = sadVals[i - 1], r = sadVals[i + 1], den = l - 2 * bestV + r; if (den > 1e-3) frac = (l - r) / (2 * den); }
+  return best + frac;
+}
+function analyze(dt) {
+  sinceNew += dt;
+  const [sx, sy, sw, sh] = coverCrop();
+  actx.drawImage(src, sx, sy, sw, sh, 0, 0, AW, AH);
+  const px = actx.getImageData(0, 0, AW, AH).data, n = AW * AH;
+  let change = 0;
+  for (let i = 0; i < n; i++) { const g = px[i * 4] * .3 + px[i * 4 + 1] * .59 + px[i * 4 + 2] * .11; tmp[i] = g; change += Math.abs(g - cur[i]); }
+  if (haveFrame && change / n < .03) return;       // カメラの新しいコマがまだ来ていない
+  const t0 = cur; cur = tmp; tmp = prev; prev = t0;
+  const dtF = Math.max(sinceNew, .008); sinceNew = 0;
+  // 足場：上下の明るさの差を、横方向にならす（横につながる輪郭だけ強く残る）
+  const R = 3;
+  let hist = new Uint16Array(64), cnt = 0;
+  for (let y = 1; y < AH - 1; y++) {
+    const o = y * AW;
+    prefix[0] = 0;
+    for (let x = 0; x < AW; x++) prefix[x + 1] = prefix[x] + (cur[o + AW + x] - cur[o - AW + x]);
+    for (let x = 0; x < AW; x++) {
+      const a = Math.max(0, x - R), b = Math.min(AW, x + R + 1);
+      const v = Math.abs(prefix[b] - prefix[a]) / (b - a);
+      E[o + x] = v;
+      hist[Math.min(63, v | 0)]++; cnt++;
+    }
+  }
+  let acc = 0, p = 63;
+  for (let i = 0; i < 64; i++) { acc += hist[i]; if (acc >= cnt * .93) { p = i; break; } }
+  T += (Math.max(9, p) - T) * .25;
+  // 流れ：高さの帯を小さな区画に分けて前のコマと照らし合わせ、多数決（中央値）をとる。
+  // 全体で見ると横切る電柱につられるので、区画ごとに見て一瞬のものを捨てる。
+  if (haveFrame) {
+    const NX = 10, bw = Math.floor(AW / NX), maxS = Math.round(AW * .16);
+    for (let b = 0; b < NB; b++) {
+      const y0 = Math.floor(AH * b / NB), y1 = Math.floor(AH * (b + 1) / NB), got = [];
+      for (let i = 0; i < NX; i++) {
+        const sh = blockShift(i * bw, bw, y0, y1, maxS, flow[b] * dtF / S);
+        if (sh !== null) got.push(sh);
+      }
+      if (got.length >= 2) {
+        got.sort((p, q) => p - q);
+        const target = got[got.length >> 1] * S / dtF;
+        flow[b] += (target - flow[b]) * .3;
+      } else flow[b] *= .9;
+    }
+  }
+  haveFrame = true;
+}
+const eAt = (cx, cy) => (cx < 0 || cy < 0 || cx >= AW || cy >= AH) ? 0 : E[cy * AW + cx];
+let flowCap = 1e9;                                 // 繰り返し模様の読み違いで極端な値が出ても暴れないように抑える
+function flowAt(y) { const b = clamp(y / H * NB - .5, 0, NB - 1.001), i = Math.floor(b); return clamp(lerp(flow[i], flow[i + 1], b - i), -flowCap, flowCap); }
+/* 足元の近くで一番強い輪郭の高さ（画面px）。なければ null */
+function trackEdge(x, y, winCells) {
+  const cx = Math.round(x / S), cy = Math.round(y / S);
+  let best = 0, row = -1;
+  for (let r = cy - winCells; r <= cy + winCells; r++) {
+    const v = eAt(cx, r) * (1 - .35 * Math.abs(r - cy) / (winCells + 1));
+    if (v > best) { best = v; row = r; }
+  }
+  return best >= T * .6 ? (row + .5) * S : null;
+}
+function firstEdgeBetween(x, y0, y1) {
+  const cx = Math.round(x / S);
+  for (let r = Math.max(2, Math.floor(y0 / S)); r <= Math.ceil(y1 / S) && r < AH - 1; r++) if (eAt(cx, r) >= T) return (r + .5) * S;
+  return null;
+}
+
+/* ---------- 棒人間 ---------- */
+const p = { x: 0, y: 0, vx: 0, vy: 0, on: false, air: 1, coyote: 0, buf: 0, phase: 0, glide: 0, dir: 1, drop: 0 };
+const G = { score: 0, falls: 0, ref: 0, auto: true, edges: false, dirHold: 0, t: 0 };
+const fx = [];
+const units = () => Math.min(W, H);
+function respawn() { p.x = W * .5; p.y = -units() * .1; p.vy = 0; p.vx = 0; p.on = false; p.air = 1; p.glide = 1.5; p.coyote = 0; }
+function fail() { G.falls++; respawn(); }
+function jumpPress() { p.buf = .14; }
+function jumpRelease() { const u = units(); if (p.vy < -u * .6 && !p.glide) p.vy = -u * .6; }
+function step(dt) {
+  G.t += dt;
+  const u = units(), g = u * 3.4, top = Math.sqrt(2 * g * u * .3), second = Math.sqrt(2 * g * u * .22);
+  // 全体の速さと進行方向（景色の流れの逆向きへ走る）
+  let sum = 0;
+  const mags = [];
+  for (let b = 0; b < NB; b++) { mags.push(Math.abs(flow[b])); sum += flow[b]; }
+  mags.sort((q, r) => r - q);
+  flowCap = Math.max(mags[1] * 1.9, u * .3);
+  G.ref += (mags[1] - G.ref) * Math.min(1, dt * 2);   // 外れ値を避けて2番目に速い帯を基準にする
+  const moving = G.ref > u * .05;
+  if (moving && Math.abs(sum) > u * .03) {
+    const want = sum < 0 ? 1 : -1;
+    if (want !== p.dir) { G.dirHold += dt; if (G.dirHold > .5) { p.dir = want; G.dirHold = 0; } } else G.dirHold = 0;
+  }
+  const run = clamp(G.ref * .68, u * .16, W * 1.1);
+  p.buf = Math.max(0, p.buf - dt);
+  if (p.glide > 0) p.glide -= dt;
+  const lead = p.dir > 0 ? W * .82 : W * .18;
+
+  // おまかせ：足場が途切れそう、または後ろへ押されたら自分で跳ぶ
+  if (G.auto) {
+    if (p.on) {
+      const ahead = trackEdge(p.x + p.dir * Math.max(run * .22, S * 4), p.y, 5);
+      const pushed = p.dir > 0 ? p.x < W * .24 : p.x > W * .76;
+      if (ahead === null || (pushed && Math.random() < dt * 3) || Math.random() < dt * .22) p.buf = .14;
+    } else if (p.vy > 0 && p.air > 0 && !firstEdgeBetween(p.x, p.y, H)) p.buf = .14;
+  }
+  if (p.buf > 0) {
+    if (p.on || p.coyote > 0) {
+      p.vy = -top; p.vx = p.on ? flowAt(p.y) + p.dir * run : p.vx;
+      p.on = false; p.coyote = 0; p.buf = 0; p.air = 1; p.glide = 0;
+    } else if (p.air > 0) {
+      p.vy = -second; p.air = 0; p.buf = 0; p.glide = 0;
+      burst(p.x, p.y);
+    }
+  }
+  if (p.on) {
+    const fl = flowAt(p.y);
+    let dirNow = p.dir;
+    if (!moving) { if (p.x > W * .85) p.dir = -1; if (p.x < W * .15) p.dir = 1; dirNow = p.dir; }
+    let nx = p.x + (fl + dirNow * run) * dt;
+    if (moving) nx = p.dir > 0 ? Math.min(nx, lead) : Math.max(nx, lead);
+    const hit = trackEdge(nx, p.y, Math.ceil(4 + Math.abs(fl) * dt / S));
+    p.x = nx;
+    if (hit === null) { p.on = false; p.coyote = .1; p.vx = fl + dirNow * run; p.vy = 0; }
+    else p.y += (hit - p.y) * Math.min(1, dt * 22);
+    p.phase += (run / u * 16 + 5) * dt;
+    G.score += Math.abs(fl) * dt / u * 6;
+  } else {
+    p.coyote = Math.max(0, p.coyote - dt);
+    const grav = p.glide > 0 && p.vy > 0 ? g * .2 : g, cap = p.glide > 0 ? u * .5 : u * 2.6;
+    p.vy = Math.min(cap, p.vy + grav * dt);
+    let nx = p.x + p.vx * dt;
+    if (p.glide > 0) nx = clamp(nx, W * .1, W * .9);
+    const ny = p.y + p.vy * dt;
+    if (p.vy >= 0) {
+      const hit = firstEdgeBetween(nx, p.y, ny);
+      if (hit !== null && hit > u * .05) {
+        p.x = nx; p.y = hit; p.on = true; p.vy = 0; p.air = 1; p.glide = 0; burst(p.x, p.y);
+        return checkOut();
+      }
+    }
+    p.x = nx; p.y = ny;
+    p.phase += dt * 5;
+  }
+  checkOut();
+}
+function checkOut() { if (p.x < -units() * .08 || p.x > W + units() * .08 || p.y > H + units() * .1) fail(); }
+function burst(x, y) { for (let i = 0; i < 6 && fx.length < 40; i++) fx.push({ x, y, vx: (Math.random() - .5) * units() * .5, vy: -Math.random() * units() * .25, t: .35 }); }
+
+/* ---------- 描画 ---------- */
+function drawStick() {
+  const u = units(), s = Math.min(u / 450, 1.25) * lerp(.72, 1.3, clamp(p.y / H, 0, 1)) * 1.25, x = p.x, y = p.y, d = p.dir;
+  const ph = p.phase, sw = Math.sin(ph), cs = Math.cos(ph), lean = p.on ? clamp(G.ref / u * .25 + .12, .12, .42) : .12;
+  const hipY = y - 19 * s, neckX = x + d * lean * 19 * s, neckY = hipY - 17 * s, headX = neckX + d * lean * 8 * s, headY = neckY - 8.5 * s;
+  const L = [];
+  const limb = (ax, ay, bx, by, cx, cy) => L.push([ax, ay, ax + d * bx, by, ax + d * cx, cy]);
+  if (p.on) {
+    for (const t of [ph, ph + Math.PI]) { const a = Math.sin(t), up = Math.max(0, Math.cos(t)); limb(x, hipY, a * 7 * s + 4 * s, hipY + 9 * s - up * 2 * s, a * 14 * s, y - up * 7 * s); }
+    limb(neckX, neckY + 2, -sw * 7 * s, neckY + 7 * s, -sw * 12 * s + 3, neckY + 3 * s - cs * 3);
+    limb(neckX, neckY + 2, sw * 7 * s, neckY + 7 * s, sw * 12 * s + 3, neckY + 3 * s + cs * 3);
+  } else {
+    const up = p.vy < 0;
+    limb(x, hipY, 9 * s, hipY + 5 * s, 4 * s, y - s); limb(x, hipY, -6 * s, hipY + 8 * s, -14 * s, y - 5 * s);
+    limb(neckX, neckY + 2, 9 * s, neckY + (up ? -6 : 3) * s, 14 * s, neckY + (up ? -14 : -4) * s);
+    limb(neckX, neckY + 2, -8 * s, neckY + 2 * s, -14 * s, neckY + (up ? -6 : -8) * s);
+  }
+  const stroke = (col, w) => {
+    ctx.strokeStyle = col; ctx.lineWidth = w; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(x, hipY); ctx.lineTo(neckX, neckY);
+    for (const q of L) { ctx.moveTo(q[0], q[1]); ctx.lineTo(q[2], q[3]); ctx.lineTo(q[4], q[5]); }
+    ctx.moveTo(headX + 6.8 * s, headY); ctx.arc(headX, headY, 6.8 * s, 0, 7);
+    ctx.stroke();
+  };
+  stroke('#ffffff', 7.5 * s); stroke('#10141c', 3.6 * s);
+}
+function render() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  if (G.edges) {
+    ctx.fillStyle = '#ffd24aaa';
+    for (let y = 2; y < AH - 1; y++) for (let x = 0; x < AW; x++) if (E[y * AW + x] >= T) ctx.fillRect(x * S, y * S, S * .8, S * .35);
+  }
+  if (!p.on && p.y > 0) {           // 次に着地する場所
+    const land = firstEdgeBetween(p.x, p.y, H);
+    if (land !== null) { ctx.strokeStyle = '#ffffffc0'; ctx.lineWidth = 2; ctx.beginPath(); ctx.ellipse(p.x, land, units() * .03, units() * .009, 0, 0, 7); ctx.stroke(); }
+  }
+  drawStick();
+  $('score').textContent = `${Math.round(G.score).toLocaleString()}点`;
+  ctx.fillStyle = '#ffffff';
+  for (const d of fx) { ctx.globalAlpha = clamp(d.t * 3, 0, 1); ctx.fillRect(d.x, d.y, 3, 3); }
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- カメラなしで試す映像 ---------- */
+let demoT = 0;
+function drawDemo(dt) {
+  demoT += dt;
+  const c = dctx, w = 640, h = 360, sp = 300;
+  const sky = c.createLinearGradient(0, 0, 0, 240); sky.addColorStop(0, '#5c9fd6'); sky.addColorStop(1, '#d8ebf2');
+  c.fillStyle = sky; c.fillRect(0, 0, w, h);
+  const ridge = (f, base, amp, col, k) => {
+    c.fillStyle = col; c.beginPath(); c.moveTo(0, h);
+    for (let x = 0; x <= w; x += 4) { const q = (x + demoT * sp * f) * k; c.lineTo(x, base + amp * Math.sin(q) + amp * .45 * Math.sin(q * 2.7 + 1) + amp * .2 * Math.sin(q * 6.1)); }
+    c.lineTo(w, h); c.fill();
+  };
+  ridge(.05, 120, 34, '#8fa9b8', .011);
+  ridge(.12, 165, 26, '#5f8a78', .017);
+  c.fillStyle = '#8ea05c'; c.fillRect(0, 220, w, h - 220);
+  const blocks = (f, spacing, minH, maxH, bw, col, baseY) => {
+    const off = demoT * sp * f, i0 = Math.floor(off / spacing) - 1;
+    for (let i = i0; i < i0 + w / spacing + 3; i++) {
+      if (hash(i, spacing) < .25) continue;
+      const hh = lerp(minH, maxH, hash(i, 2)), x = i * spacing - off;
+      c.fillStyle = col[Math.floor(hash(i, 3) * col.length)]; c.fillRect(x, baseY - hh, bw * (.7 + hash(i, 4) * .6), hh);
+    }
+  };
+  blocks(.45, 110, 30, 85, 80, ['#c9c4b6', '#8c9098', '#e0d8c6', '#7d7566'], 280);
+  // 手前の防音壁と電柱
+  const off = demoT * sp;
+  c.fillStyle = '#b9b6ab'; c.fillRect(0, 300, w, 60);
+  c.fillStyle = '#7a776e';
+  for (let i = Math.floor(off / 90) - 1; i < off / 90 + 9; i++) c.fillRect(i * 90 - off, 300, 3, 60);
+  c.fillStyle = '#4a4d52';
+  for (let i = Math.floor(off / 340) - 1; i < off / 340 + 4; i++) c.fillRect(i * 340 - off, 70, 8, 290);
+}
+
+/* ---------- 開始と終了 ---------- */
+function resize() {
+  W = Math.max(innerWidth, 320); H = Math.max(innerHeight, 180); dpr = Math.min(devicePixelRatio || 1, 2);
+  fg.width = Math.round(W * dpr); fg.height = Math.round(H * dpr);
+  if (running) setupAnalysis();
+}
+addEventListener('resize', resize);
+addEventListener('orientationchange', () => setTimeout(resize, 200));
+function begin(source, w, h) {
+  src = source; srcW = w; srcH = h;
+  running = true;
+  resize(); setupAnalysis();
+  G.score = 0; G.falls = 0; G.ref = 0; T = 18;
+  respawn();
+  $('menu').hidden = true; $('hud').hidden = false; $('hint').hidden = false;
+  setTimeout(() => { $('hint').hidden = true; }, 6000);
+  navigator.wakeLock?.request?.('screen').then(l => { wake = l; }).catch(() => {});
+  last = performance.now();
+}
+function end() {
+  running = false;
+  const st = video.srcObject;
+  if (st) { st.getTracks().forEach(t => t.stop()); video.srcObject = null; }
+  video.hidden = true; demo.hidden = true;
+  wake?.release?.().catch(() => {}); wake = null;
+  $('menu').hidden = false; $('hud').hidden = true; $('hint').hidden = true;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, fg.width, fg.height);
+}
+function showErr(msg) { const e = $('err'); e.textContent = msg; e.hidden = false; }
+$('btnCam').addEventListener('click', async () => {
+  $('err').hidden = true;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    showErr(isSecureContext ? 'このブラウザではカメラを使えません。SafariかChromeで開いてください。' : 'カメラは https のページでしか使えません。公開されたURLから開いてください。');
+    return;
+  }
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
+    video.srcObject = st; video.hidden = false;
+    await video.play();
+    if (!video.videoWidth) await new Promise(r => video.addEventListener('loadedmetadata', r, { once: true }));
+    begin(video, video.videoWidth, video.videoHeight);
+  } catch (e) {
+    video.hidden = true;
+    showErr(e && e.name === 'NotAllowedError'
+      ? 'カメラの使用が許可されませんでした。ブラウザの設定でこのページのカメラを許可して、もう一度押してください。'
+      : 'カメラを開けませんでした。他のアプリがカメラを使っていないか確認して、もう一度押してください。');
+  }
+});
+$('btnDemo').addEventListener('click', () => {
+  $('err').hidden = true;
+  demo.hidden = false; demo.id = 'demo'; demo.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;object-fit:cover';
+  demoT = 0; drawDemo(0);
+  begin(demo, 640, 360);
+});
+const toggle = (id, key) => $(id).addEventListener('click', e => { G[key] = !G[key]; e.currentTarget.setAttribute('aria-pressed', G[key]); });
+toggle('btnAuto', 'auto'); toggle('btnEdges', 'edges');
+$('btnEnd').addEventListener('click', end);
+fg.addEventListener('pointerdown', e => { if (running) { e.preventDefault(); jumpPress(); } });
+addEventListener('pointerup', () => { if (running) jumpRelease(); });
+addEventListener('keydown', e => { if (running && e.code === 'Space') { e.preventDefault(); if (!e.repeat) jumpPress(); } });
+addEventListener('keyup', e => { if (running && e.code === 'Space') jumpRelease(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && running) navigator.wakeLock?.request?.('screen').then(l => { wake = l; }).catch(() => {});
+});
+
+/* ---------- ループ ---------- */
+let last = performance.now();
+function tick(dt) {
+  if (src === demo) drawDemo(dt);
+  analyze(dt);
+  step(dt);
+}
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, .05);
+  last = now;
+  if (running && (src !== video || video.readyState >= 2)) { tick(dt); render(); }
+  requestAnimationFrame(frame);
+}
+resize();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
